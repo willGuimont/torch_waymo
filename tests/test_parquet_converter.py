@@ -3,9 +3,11 @@ import pickle
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
+import pytest
 
 from torch_waymo import WaymoDataset
-from torch_waymo.converters.geometry import range_image_to_point_cloud
+from torch_waymo.convert_waymo import detect_format
+from torch_waymo.converters.geometry import beam_inclinations, range_image_to_point_cloud
 from torch_waymo.converters.parquet import generate_parquet_cache
 from torch_waymo.protocol.dataset_proto import CameraName, LaserName
 
@@ -17,7 +19,7 @@ FILENAME = f"{SEGMENT}.parquet"
 
 def _write(root, component, rows):
     path = root / "training" / component
-    path.mkdir(parents=True)
+    path.mkdir(parents=True, exist_ok=True)
     pq.write_table(pa.Table.from_pylist(rows), path / FILENAME)
 
 
@@ -180,9 +182,9 @@ def _make_dataset(root):
                 **_component(
                     "LiDARCameraProjectionComponent",
                     **{
-                        "range_image_return1.values": [1.0, 10.0, 20.0, 0.0, 0.0, 0.0] * 2,
+                        "range_image_return1.values": [1, 10, 20, 0, 0, 0] * 2,
                         "range_image_return1.shape": [1, 2, 6],
-                        "range_image_return2.values": [0.0] * 12,
+                        "range_image_return2.values": [0] * 12,
                         "range_image_return2.shape": [1, 2, 6],
                     },
                 ),
@@ -402,6 +404,7 @@ def test_converts_full_parquet_frame(tmp_path):
     assert frame.lasers[0].name == LaserName.TOP
     assert frame.lasers[0].ri_return1.values.shape == (1, 2, 4)
     assert frame.lasers[0].ri_return1.camera_projection.shape == (1, 2, 6)
+    assert frame.lasers[0].ri_return1.camera_projection.dtype == np.int32
     assert frame.lasers[0].ri_return1.segmentation_label.shape == (1, 2, 2)
     assert frame.points[0].shape == (2, 3)
     assert frame.laser_labels[0].camera_synced_box.center_x == 1.5
@@ -434,3 +437,141 @@ def test_converts_simplified_parquet_frame_without_camera_components(tmp_path):
     assert frame.context.camera_calibrations == []
     assert frame.points[0].shape == (2, 3)
     assert frame.laser_labels[0].id == "lidar-object"
+
+
+def test_beam_inclinations_uses_waymo_bin_centers():
+    np.testing.assert_allclose(beam_inclinations(4, [], -1.0, 1.0), [0.75, 0.25, -0.25, -0.75])
+    np.testing.assert_allclose(beam_inclinations(1, [], -1.0, 1.0), [0.0])
+    np.testing.assert_allclose(beam_inclinations(3, [-0.5, 0.0, 0.2], -1.0, 1.0), [0.2, 0.0, -0.5])
+
+
+def test_camera_keypoints_preserves_nulls_as_none(tmp_path):
+    _make_dataset(tmp_path)
+    _write(
+        tmp_path,
+        "camera_hkp",
+        [
+            _frame(
+                **{"key.camera_name": 1, "key.camera_object_id": "camera-object"},
+                **_component(
+                    "CameraHumanKeypointsComponent",
+                    **{
+                        "camera_keypoints[*].type": [1, 5],
+                        "camera_keypoints[*].keypoint_2d.location_px.x": [11.0, None],
+                        "camera_keypoints[*].keypoint_2d.location_px.y": [22.0, None],
+                        "camera_keypoints[*].keypoint_2d.visibility.is_occluded": [False, None],
+                        "camera_keypoints[*].keypoint_3d.location_m.x": [None, 1.0],
+                        "camera_keypoints[*].keypoint_3d.location_m.y": [None, 2.0],
+                        "camera_keypoints[*].keypoint_3d.location_m.z": [None, 3.0],
+                        "camera_keypoints[*].keypoint_3d.visibility.is_occluded": [None, True],
+                    },
+                ),
+            )
+        ],
+    )
+
+    generate_parquet_cache(tmp_path, "training")
+
+    kps = WaymoDataset(tmp_path / "converted", "training")[0].camera_labels[0].labels[0].camera_keypoints.keypoint
+    assert len(kps) == 2
+    assert kps[0].keypoint_2d is not None and kps[0].keypoint_2d.location_px.x == 11.0
+    assert kps[0].keypoint_3d is None
+    assert kps[1].keypoint_2d is None
+    assert kps[1].keypoint_3d is not None and kps[1].keypoint_3d.location_m.z == 3.0
+
+
+def test_lidar_camera_synced_box_handles_null_and_unknown_camera(tmp_path):
+    _make_dataset(tmp_path)
+    _write(
+        tmp_path,
+        "lidar_camera_synced_box",
+        [
+            _frame(
+                **{"key.laser_object_id": "lidar-object"},
+                **_component(
+                    "LiDARCameraSyncedBoxComponent",
+                    **{
+                        "most_visible_camera_name": None,
+                        "camera_synced_box.center.x": 1.5,
+                        "camera_synced_box.center.y": 2.0,
+                        "camera_synced_box.center.z": 3.0,
+                        "camera_synced_box.size.x": 4.0,
+                        "camera_synced_box.size.y": 5.0,
+                        "camera_synced_box.size.z": 6.0,
+                        "camera_synced_box.heading": 0.5,
+                    },
+                ),
+            )
+        ],
+    )
+
+    generate_parquet_cache(tmp_path, "training")
+
+    label = WaymoDataset(tmp_path / "converted", "training")[0].laser_labels[0]
+    assert label.most_visible_camera_name == ""
+    assert label.camera_synced_box is not None and label.camera_synced_box.center_x == 1.5
+
+
+def test_empty_range_image_shape_returns_none(tmp_path):
+    _make_dataset(tmp_path)
+    _write(
+        tmp_path,
+        "lidar",
+        [
+            _frame(
+                **{"key.laser_name": 1},
+                **_component(
+                    "LiDARComponent",
+                    **{
+                        "range_image_return1.values": [1.0, 0.1, 0.2, 0.0, 2.0, 0.3, 0.4, 1.0],
+                        "range_image_return1.shape": [1, 2, 4],
+                        "range_image_return2.values": pa.array([], type=pa.float32()).to_pylist(),
+                        "range_image_return2.shape": pa.array([], type=pa.int32()).to_pylist(),
+                    },
+                ),
+            )
+        ],
+    )
+
+    generate_parquet_cache(tmp_path, "training")
+
+    frame = WaymoDataset(tmp_path / "converted", "training")[0]
+    assert frame.lasers[0].ri_return2.values is None
+
+
+def test_resume_skips_converted_sequence_without_reading_other_components(tmp_path):
+    _make_dataset(tmp_path)
+    generate_parquet_cache(tmp_path, "training")
+
+    # Remove heavy components; a resumed run should skip the completed sequence entirely.
+    (tmp_path / "training" / "camera_image" / FILENAME).unlink()
+    (tmp_path / "training" / "lidar" / FILENAME).unlink()
+
+    generate_parquet_cache(tmp_path, "training")
+    assert len(WaymoDataset(tmp_path / "converted", "training")) == 1
+
+
+def test_simplified_mode_does_not_read_unused_components(tmp_path):
+    _make_dataset(tmp_path)
+    for component in ("camera_image", "lidar_camera_projection", "lidar_segmentation"):
+        (tmp_path / "training" / component / FILENAME).write_bytes(b"not a parquet file")
+
+    generate_parquet_cache(tmp_path, "training", simplified=True)
+    frame = WaymoDataset(tmp_path / "converted_simplified", "training")[0]
+    assert frame.points[0].shape == (2, 3)
+
+
+def test_detect_format_validates_split(tmp_path):
+    with pytest.raises(FileNotFoundError, match="Split directory does not exist"):
+        detect_format(str(tmp_path), "training")
+
+    split_dir = tmp_path / "training"
+    split_dir.mkdir()
+    with pytest.raises(FileNotFoundError, match="Could not detect"):
+        detect_format(tmp_path, "training")
+
+    (split_dir / "segment-0.tfrecord").write_bytes(b"")
+    assert detect_format(tmp_path, "training") == "tfrecord"
+
+    (split_dir / "vehicle_pose").mkdir()
+    assert detect_format(tmp_path, "training") == "parquet"

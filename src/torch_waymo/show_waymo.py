@@ -7,9 +7,13 @@ from torch_waymo import WaymoDataset
 try:
     from PIL import Image
 except ImportError as e:
-    raise ImportError("Pillow is required for this demo. Install with `uv add pillow`.") from e
+    raise ImportError("Pillow is required for this demo. Install with `uv sync --extra examples`.") from e
 
-import matplotlib.pyplot as plt
+try:
+    import matplotlib.pyplot as plt
+except ImportError as e:
+    raise ImportError("Matplotlib is required for this demo. Install with `uv sync --extra examples`.") from e
+
 import numpy as np
 
 from torch_waymo.protocol.dataset_proto import CameraName
@@ -82,7 +86,8 @@ def _describe_frame(frame, index: int) -> str:
 
 def _show_frames(dataset_path: str, split: str, num_frames: int):
     dataset = WaymoDataset(dataset_path, split)
-    for i in range(num_frames):
+    limit = min(max(num_frames, 0), len(dataset))
+    for i in range(limit):
         frame = dataset[i]
         print(_describe_frame(frame, i))
         if hasattr(frame, "images"):
@@ -103,9 +108,9 @@ def _show_frames(dataset_path: str, split: str, num_frames: int):
                     c = idx % cols
                     ax = axes[r, c]
                     data = cam_img.image
-                    if isinstance(data, bytes):
+                    if isinstance(data, (bytes, bytearray, memoryview)):
                         try:
-                            arr = _decode_image(data)
+                            arr = _decode_image(bytes(data))
                         except Exception as e:
                             print(f"Decode failure for frame {i} image {idx}: {e}")
                             arr = np.zeros((32, 32, 3), dtype=np.uint8)

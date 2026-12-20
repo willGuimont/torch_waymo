@@ -81,6 +81,6 @@ class Label:
 
 @dataclass
 class Polygon2dProto:
-    x: [float]
-    y: [float]
+    x: list[float]
+    y: list[float]
     id: str

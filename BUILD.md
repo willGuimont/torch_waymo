@@ -10,7 +10,7 @@ uv build
 uv run twine check dist/*
 ```
 
-Publishing is automated by `.github/workflows/publish.yml`. Create a GitHub release after updating the version in `pyproject.toml`; the workflow builds the release artifacts and publishes them to PyPI with Trusted Publishing.
+Publishing is automated by `.github/workflows/publish.yml`. Create a GitHub release after updating `__version__` in `src/torch_waymo/__init__.py`; the workflow builds the release artifacts and publishes them to PyPI with Trusted Publishing.
 
 The `torch_waymo` project on PyPI must have a Trusted Publisher configured with:
 

@@ -1,5 +1,6 @@
 """TensorFlow-free converter for the Waymo v2 modular Parquet format."""
 
+import os
 import pathlib
 from collections import defaultdict
 from collections.abc import Iterator
@@ -7,7 +8,7 @@ from collections.abc import Iterator
 import numpy as np
 import tqdm
 
-from torch_waymo.converters.common import output_split_path, write_frame, write_sequence_lengths
+from torch_waymo.converters.common import frame_exists, output_split_path, write_frame, write_sequence_lengths
 from torch_waymo.converters.geometry import beam_inclinations, range_image_to_point_cloud
 from torch_waymo.dataset import SimplifiedFrame
 from torch_waymo.protocol.dataset_proto import (
@@ -95,7 +96,10 @@ def _batch_rows(batch) -> Iterator[dict]:
                 or pa.types.is_large_list(scalar.type)
                 or pa.types.is_fixed_size_list(scalar.type)
             ):
-                row[name] = scalar.values.to_numpy(zero_copy_only=False)
+                if scalar.values.null_count == 0:
+                    row[name] = scalar.values.to_numpy(zero_copy_only=False)
+                else:
+                    row[name] = scalar.as_py()
             else:
                 row[name] = scalar.as_py()
         yield row
@@ -169,9 +173,20 @@ def _reshape(row: dict | None, component: str, field: str, *, dtype=None) -> np.
         return None
     values = row.get(_column(component, f"{field}.values"))
     shape = row.get(_column(component, f"{field}.shape"))
-    if values is None or shape is None:
+    if values is None or shape is None or len(shape) == 0:
         return None
     return np.asarray(values, dtype=dtype).reshape(shape)
+
+
+def _item(values, index: int):
+    if index >= len(values):
+        return None
+    value = values[index]
+    if value is None:
+        return None
+    if isinstance(value, (float, np.floating)) and np.isnan(value):
+        return None
+    return value
 
 
 def _transform(row: dict, component: str, field: str) -> np.ndarray:
@@ -234,14 +249,26 @@ def _camera_keypoints(row: dict | None) -> CameraKeypoints:
     o3 = _value(row, component, f"{prefix}.keypoint_3d.visibility.is_occluded", [])
     keypoints = []
     for index, keypoint_type in enumerate(types):
+        if keypoint_type is None or (isinstance(keypoint_type, (float, np.floating)) and np.isnan(keypoint_type)):
+            continue
         point2d = None
-        if index < len(x2) and x2[index] is not None:
-            point2d = Keypoint2d(Vec2d(float(x2[index]), float(y2[index])), KeypointVisibility(bool(o2[index])))
+        x2_val = _item(x2, index)
+        y2_val = _item(y2, index)
+        if x2_val is not None and y2_val is not None:
+            o2_val = _item(o2, index)
+            point2d = Keypoint2d(
+                Vec2d(float(x2_val), float(y2_val)),
+                KeypointVisibility(bool(o2_val) if o2_val is not None else False),
+            )
         point3d = None
-        if index < len(x3) and x3[index] is not None:
+        x3_val = _item(x3, index)
+        y3_val = _item(y3, index)
+        z3_val = _item(z3, index)
+        if x3_val is not None and y3_val is not None and z3_val is not None:
+            o3_val = _item(o3, index)
             point3d = Keypoint3d(
-                KeypointVisibility(bool(o3[index])),
-                Vec3d(float(x3[index]), float(y3[index]), float(z3[index])),
+                KeypointVisibility(bool(o3_val) if o3_val is not None else False),
+                Vec3d(float(x3_val), float(y3_val), float(z3_val)),
             )
         keypoints.append(CameraKeypoint(KeypointType(int(keypoint_type)), point2d, point3d))
     return CameraKeypoints(keypoints)
@@ -257,18 +284,26 @@ def _lidar_keypoints(row: dict | None) -> LaserKeypoints:
     ys = _value(row, component, f"{prefix}.keypoint_3d.location_m.y", [])
     zs = _value(row, component, f"{prefix}.keypoint_3d.location_m.z", [])
     occluded = _value(row, component, f"{prefix}.keypoint_3d.visibility.is_occluded", [])
-    return LaserKeypoints(
-        [
+    keypoints = []
+    for index, keypoint_type in enumerate(types):
+        if keypoint_type is None or (isinstance(keypoint_type, (float, np.floating)) and np.isnan(keypoint_type)):
+            continue
+        x_val = _item(xs, index)
+        y_val = _item(ys, index)
+        z_val = _item(zs, index)
+        o_val = _item(occluded, index)
+        location = (
+            Vec3d(float(x_val), float(y_val), float(z_val))
+            if x_val is not None and y_val is not None and z_val is not None
+            else None
+        )
+        keypoints.append(
             LaserKeypoint(
                 KeypointType(int(keypoint_type)),
-                Keypoint3d(
-                    KeypointVisibility(bool(occluded[index])),
-                    Vec3d(float(xs[index]), float(ys[index]), float(zs[index])),
-                ),
+                Keypoint3d(KeypointVisibility(bool(o_val) if o_val is not None else False), location),
             )
-            for index, keypoint_type in enumerate(types)
-        ]
-    )
+        )
+    return LaserKeypoints(keypoints)
 
 
 def _object_counts(row: dict, field: str) -> list[ObjectCount]:
@@ -337,10 +372,16 @@ def _segmentation(row: dict | None) -> CameraSegmentationLabel:
     locals_ = _value(row, component, "instance_id_to_global_id_mapping.local_instance_ids", [])
     globals_ = _value(row, component, "instance_id_to_global_id_mapping.global_instance_ids", [])
     tracked = _value(row, component, "instance_id_to_global_id_mapping.is_tracked", [])
-    mappings = [
-        InstanceIDToGlobalIDMapping(int(local), int(global_), bool(is_tracked))
-        for local, global_, is_tracked in zip(locals_, globals_, tracked)
-    ]
+    mappings = []
+    for index, (local, global_) in enumerate(zip(locals_, globals_)):
+        is_tracked = _item(tracked, index)
+        mappings.append(
+            InstanceIDToGlobalIDMapping(
+                int(local),
+                int(global_),
+                bool(is_tracked) if is_tracked is not None else False,
+            )
+        )
     return CameraSegmentationLabel(
         panoptic_label_divisor=int(_value(row, component, "panoptic_label_divisor", 0)),
         panoptic_label=bytes(_value(row, component, "panoptic_label", b"")),
@@ -390,7 +431,7 @@ def _range_image(
     field = f"range_image_return{return_number}"
     return RangeImage(
         values=_reshape(lidar_row, "LiDARComponent", field, dtype=np.float32),
-        camera_projection=_reshape(projection_row, "LiDARCameraProjectionComponent", field, dtype=np.float32),
+        camera_projection=_reshape(projection_row, "LiDARCameraProjectionComponent", field, dtype=np.int32),
         pose=(
             _reshape(pose_row, "LiDARPoseComponent", "range_image_return1", dtype=np.float32)
             if return_number == 1
@@ -420,6 +461,16 @@ def _lasers(
     return lasers
 
 
+def _most_visible_camera_name(synced_row: dict | None) -> str:
+    if synced_row is None:
+        return ""
+    raw = _value(synced_row, "LiDARCameraSyncedBoxComponent", "most_visible_camera_name", 0)
+    if isinstance(raw, str):
+        return "" if raw == CameraName.UNKNOWN.name else raw
+    camera = CameraName(int(raw))
+    return "" if camera == CameraName.UNKNOWN else camera.name
+
+
 def _laser_labels(
     rows: list[dict],
     synced: dict[tuple, dict],
@@ -442,13 +493,7 @@ def _laser_labels(
                 num_lidar_points_in_box=int(_value(row, component, "num_lidar_points_in_box", 0)),
                 num_top_lidar_points_in_box=int(_value(row, component, "num_top_lidar_points_in_box", 0)),
                 laser_keypoints=_lidar_keypoints(keypoints.get((object_id,))),
-                most_visible_camera_name=(
-                    CameraName(
-                        int(_value(synced_row, "LiDARCameraSyncedBoxComponent", "most_visible_camera_name"))
-                    ).name
-                    if synced_row is not None
-                    else ""
-                ),
+                most_visible_camera_name=_most_visible_camera_name(synced_row),
                 camera_synced_box=(
                     _box3d(synced_row, "LiDARCameraSyncedBoxComponent", "camera_synced_box")
                     if synced_row is not None
@@ -538,10 +583,25 @@ def _points(lasers: list[Laser], calibrations: list[LaserCalibration], frame_pos
 
 
 def _convert_sequence(
-    split_path: pathlib.Path, pose_path: pathlib.Path, simplified: bool
-) -> Iterator[Frame | SimplifiedFrame]:
+    split_path: pathlib.Path,
+    pose_path: pathlib.Path,
+    simplified: bool,
+    *,
+    output_path: pathlib.Path | None = None,
+    start_index: int = 0,
+) -> Iterator[Frame | SimplifiedFrame | None]:
     filename = pose_path.name
-    vehicle_pose_rows = _read_rows(split_path, "vehicle_pose", filename, required=True)
+    vehicle_pose_rows = sorted(
+        _read_rows(split_path, "vehicle_pose", filename, required=True),
+        key=lambda row: row[_TIMESTAMP],
+    )
+    if output_path is not None and all(
+        frame_exists(output_path, start_index + offset) for offset in range(len(vehicle_pose_rows))
+    ):
+        for _ in vehicle_pose_rows:
+            yield None
+        return
+
     stats_rows = _group_timestamp(_read_rows(split_path, "stats", filename, required=True))
     camera_calibrations = _camera_calibrations(
         _read_rows(split_path, "camera_calibration", filename, required=not simplified)
@@ -549,23 +609,31 @@ def _convert_sequence(
     lidar_calibrations = _lidar_calibrations(_read_rows(split_path, "lidar_calibration", filename, required=True))
 
     required_components = {"lidar"}
-    if not simplified:
+    if simplified:
+        components = (
+            "lidar",
+            "lidar_pose",
+            "lidar_box",
+            "lidar_camera_synced_box",
+            "lidar_hkp",
+        )
+    else:
         required_components.add("camera_image")
-    components = (
-        "camera_image",
-        "camera_segmentation",
-        "camera_box",
-        "camera_to_lidar_box_association",
-        "camera_hkp",
-        "lidar",
-        "lidar_camera_projection",
-        "lidar_pose",
-        "lidar_segmentation",
-        "lidar_box",
-        "lidar_camera_synced_box",
-        "lidar_hkp",
-        "projected_lidar_box",
-    )
+        components = (
+            "camera_image",
+            "camera_segmentation",
+            "camera_box",
+            "camera_to_lidar_box_association",
+            "camera_hkp",
+            "lidar",
+            "lidar_camera_projection",
+            "lidar_pose",
+            "lidar_segmentation",
+            "lidar_box",
+            "lidar_camera_synced_box",
+            "lidar_hkp",
+            "projected_lidar_box",
+        )
     large_components = {"camera_image", "lidar", "lidar_camera_projection", "lidar_pose", "lidar_segmentation"}
     readers = {
         component: _TimestampReader(
@@ -578,7 +646,10 @@ def _convert_sequence(
         for component in components
     }
 
-    for pose_row in sorted(vehicle_pose_rows, key=lambda row: row[_TIMESTAMP]):
+    for offset, pose_row in enumerate(vehicle_pose_rows):
+        if output_path is not None and frame_exists(output_path, start_index + offset):
+            yield None
+            continue
         timestamp = int(pose_row[_TIMESTAMP])
         stats_for_frame = stats_rows.get(timestamp)
         if not stats_for_frame:
@@ -588,7 +659,7 @@ def _convert_sequence(
         frame_rows = {component: reader.read(timestamp) for component, reader in readers.items()}
 
         def rows(component: str) -> list[dict]:
-            return frame_rows[component]
+            return frame_rows.get(component, [])
 
         segment_name = str(pose_row["key.segment_context_name"])
         context = _context(segment_name, stats_for_frame[0], camera_calibrations, lidar_calibrations)
@@ -629,8 +700,9 @@ def _convert_sequence(
         )
 
 
-def generate_parquet_cache(root_path: pathlib.Path, split: str, simplified: bool = False) -> None:
+def generate_parquet_cache(root_path: str | os.PathLike[str], split: str, simplified: bool = False) -> None:
     """Convert one split of the Waymo v2 modular dataset into frame pickles."""
+    root_path = pathlib.Path(root_path).expanduser()
     split_path = root_path / split
     pose_path = split_path / "vehicle_pose"
     sequence_paths = sorted(pose_path.glob("*.parquet"))
@@ -642,8 +714,15 @@ def generate_parquet_cache(root_path: pathlib.Path, split: str, simplified: bool
     sequence_lengths = []
     for sequence_path in tqdm.tqdm(sequence_paths, desc=f"Converting {split}"):
         sequence_length = 0
-        for frame in _convert_sequence(split_path, sequence_path, simplified):
-            write_frame(output_path, frame_index, frame, compress=True)
+        for frame in _convert_sequence(
+            split_path,
+            sequence_path,
+            simplified,
+            output_path=output_path,
+            start_index=frame_index,
+        ):
+            if frame is not None:
+                write_frame(output_path, frame_index, frame, compress=True)
             frame_index += 1
             sequence_length += 1
         sequence_lengths.append(sequence_length)

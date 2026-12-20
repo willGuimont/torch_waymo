@@ -66,7 +66,7 @@ def range_image_to_point_cloud(
 def beam_inclinations(height: int, values, minimum: float, maximum: float) -> np.ndarray:
     """Build inclinations in the row order used by Waymo range images."""
     if values is None or len(values) == 0:
-        inclinations = np.linspace(minimum, maximum, height, dtype=np.float64)
+        inclinations = (np.arange(height, dtype=np.float64) + 0.5) / height * (maximum - minimum) + minimum
     else:
         inclinations = np.asarray(values, dtype=np.float64)
     return inclinations[::-1]

@@ -1,4 +1,6 @@
 import gzip
+import operator
+import os
 import pathlib
 import pickle
 from collections.abc import Callable
@@ -10,7 +12,7 @@ from .simplified_frame import SimplifiedFrame
 
 
 class WaymoDataset(Dataset):
-    def __init__(self, root_path: str, split: str, transform: Callable | None = None):
+    def __init__(self, root_path: str | os.PathLike[str], split: str, transform: Callable | None = None):
         self._root_path = pathlib.Path(root_path).expanduser()
         self._split = split
         self._split_path = self._root_path.joinpath(split)
@@ -39,6 +41,13 @@ class WaymoDataset(Dataset):
         return sum(self._seq_lens)
 
     def __getitem__(self, idx: int) -> SimplifiedFrame | Frame:
+        idx = operator.index(idx)
+        length = len(self)
+        if idx < 0:
+            idx += length
+        if idx < 0 or idx >= length:
+            raise IndexError(f"Frame index {idx} out of range for dataset of length {length}.")
+
         path = self._split_path.joinpath(f"{idx}.pkl")
         if not path.exists():
             path = self._split_path.joinpath(f"{idx}.pkl.gz")

@@ -5,6 +5,7 @@ Based on https://github.com/waymo-research/waymo-open-dataset/blob/master/waymo_
 import types
 import typing
 from dataclasses import dataclass, fields, is_dataclass
+from enum import IntEnum
 
 import numpy as np
 
@@ -27,6 +28,20 @@ def fullname(o):
     return module + "." + klass.__qualname__
 
 
+def _optional_dataclass(annotation) -> type | None:
+    """Return the dataclass type if ``annotation`` is ``Dataclass | None``."""
+    origin = typing.get_origin(annotation)
+    if origin not in (typing.Union, types.UnionType):
+        return None
+    args = typing.get_args(annotation)
+    if type(None) not in args:
+        return None
+    concrete_types = [member for member in args if member is not type(None)]
+    if len(concrete_types) == 1 and is_dataclass(concrete_types[0]):
+        return concrete_types[0]
+    return None
+
+
 def from_data(cls: type[T], data) -> T:
     """
     Convert a protobuf message to a dataclass instance.
@@ -35,7 +50,10 @@ def from_data(cls: type[T], data) -> T:
     :param data: the protobuf message
     :return: the dataclass instance
     """
-    from waymo_open_dataset import dataset_pb2
+    try:
+        from waymo_open_dataset import dataset_pb2
+    except ImportError:
+        dataset_pb2 = None
 
     origin = typing.get_origin(cls)
     if origin in (typing.Union, types.UnionType):
@@ -44,8 +62,14 @@ def from_data(cls: type[T], data) -> T:
             return data
         return from_data(concrete_types[0], data)
 
-    if isinstance(data, dataset_pb2.Transform):
-        return np.array(data.transform).reshape((4, 4))
+    is_transform_proto = (dataset_pb2 is not None and isinstance(data, dataset_pb2.Transform)) or (
+        cls is Transform and hasattr(data, "transform")
+    )
+    if is_transform_proto:
+        values = np.asarray(data.transform, dtype=np.float64)
+        if values.size == 0:
+            return np.zeros((4, 4), dtype=np.float64)
+        return values.reshape((4, 4))
     if isinstance(cls, list) or origin is list:
         if isinstance(cls, list):
             element_type = cls[0]
@@ -53,12 +77,26 @@ def from_data(cls: type[T], data) -> T:
             element_type = typing.get_args(cls)[0]
         return [from_data(element_type, d) for d in data]
 
+    if isinstance(cls, type) and issubclass(cls, IntEnum):
+        try:
+            return cls(data)
+        except ValueError:
+            return data
+
     if not is_dataclass(cls):
         return data
 
     attributes = {}
+    has_field = getattr(data, "HasField", None)
     for field in fields(cls):
         if hasattr(data, field.name):
+            if callable(has_field) and _optional_dataclass(field.type) is not None:
+                try:
+                    if not has_field(field.name):
+                        attributes[field.name] = None
+                        continue
+                except ValueError:
+                    pass
             field_data = getattr(data, field.name)
             attributes[field.name] = from_data(field.type, field_data)
 
@@ -132,7 +170,7 @@ class CameraCalibration:
 
     name: CameraName
     # 1d Array of [f_u, f_v, c_u, c_v, k{1, 2}, p{1, 2}, k{3}], follows the same definition as OpenCV
-    intrinsic: [float]
+    intrinsic: list[float]
     extrinsic: Transform
     width: int
     height: int
@@ -146,7 +184,7 @@ class LaserCalibration:
     """
 
     name: LaserName
-    beam_inclinations: [float]
+    beam_inclinations: list[float]
     beam_inclination_min: float
     beam_inclination_max: float
     extrinsic: Transform
@@ -168,8 +206,8 @@ class Stats:
     Dataset statistics for the context.
     """
 
-    laser_object_counts: [ObjectCount]
-    camera_object_counts: [ObjectCount]
+    laser_object_counts: list[ObjectCount]
+    camera_object_counts: list[ObjectCount]
     time_of_day: str
     location: str
     weather: str
@@ -182,8 +220,8 @@ class Context:
     """
 
     name: str
-    camera_calibrations: [CameraCalibration]
-    laser_calibrations: [LaserCalibration]
+    camera_calibrations: list[CameraCalibration]
+    laser_calibrations: list[LaserCalibration]
     stats: Stats
 
 

@@ -11,22 +11,35 @@ def output_split_path(root_path: pathlib.Path, split: str, simplified: bool) -> 
     return path
 
 
+def frame_exists(path: pathlib.Path, index: int) -> bool:
+    return (path / f"{index}.pkl").exists() or (path / f"{index}.pkl.gz").exists()
+
+
 def write_sequence_lengths(path: pathlib.Path, lengths: Sequence[int]) -> None:
-    with (path / "len.pkl").open("wb") as file:
-        pickle.dump(list(lengths), file)
+    target_path = path / "len.pkl"
+    temporary_path = path / ".len.pkl.tmp"
+    try:
+        with temporary_path.open("wb") as file:
+            pickle.dump(list(lengths), file)
+        temporary_path.replace(target_path)
+    except BaseException:
+        temporary_path.unlink(missing_ok=True)
+        raise
 
 
 def write_frame(path: pathlib.Path, index: int, frame, *, compress: bool = False) -> None:
-    plain_path = path / f"{index}.pkl"
-    compressed_path = path / f"{index}.pkl.gz"
-    if plain_path.exists() or compressed_path.exists():
+    if frame_exists(path, index):
         return
-    frame_path = compressed_path if compress else plain_path
+    frame_path = path / (f"{index}.pkl.gz" if compress else f"{index}.pkl")
     temporary_path = frame_path.with_name(f".{frame_path.name}.tmp")
-    if compress:
-        file = gzip.open(temporary_path, "wb", compresslevel=1)
-    else:
-        file = temporary_path.open("wb")
-    with file:
-        pickle.dump(frame, file, protocol=pickle.HIGHEST_PROTOCOL)
-    temporary_path.replace(frame_path)
+    try:
+        if compress:
+            file = gzip.open(temporary_path, "wb", compresslevel=1)
+        else:
+            file = temporary_path.open("wb")
+        with file:
+            pickle.dump(frame, file, protocol=pickle.HIGHEST_PROTOCOL)
+        temporary_path.replace(frame_path)
+    except BaseException:
+        temporary_path.unlink(missing_ok=True)
+        raise

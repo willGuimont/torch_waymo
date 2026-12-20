@@ -7,6 +7,7 @@ app = marimo.App(width="medium")
 @app.cell
 def _():
     import io
+    import math
     import os
     from pathlib import Path
 
@@ -30,6 +31,7 @@ def _():
         Rectangle,
         WaymoDataset,
         io,
+        math,
         mo,
         np,
         os,
@@ -97,7 +99,7 @@ def _(Path, WaymoDataset, dataset_path_input, mo, split_select):
         except Exception as err:
             load_error_msg = str(err)
 
-    if dataset is not None:
+    if dataset is not None and len(dataset) > 0:
         frame_index_slider = mo.ui.slider(
             start=0,
             stop=len(dataset) - 1,
@@ -113,6 +115,8 @@ def _(Path, WaymoDataset, dataset_path_input, mo, split_select):
             ]
         )
     else:
+        if dataset is not None and len(dataset) == 0:
+            load_error_msg = f"Split `{split_name}` in `{dataset_root}` contains 0 frames."
         frame_index_slider = None
         status_view = mo.callout(
             mo.md(
@@ -203,6 +207,7 @@ def _(
     camera_view_mode,
     frame,
     io,
+    math,
     mo,
     np,
     plt,
@@ -270,9 +275,12 @@ def _(
                 ]
             )
         else:
-            # 5 Cameras Grid View
-            fig, axes = plt.subplots(2, 3, figsize=(13, 7), dpi=90)
-            axes = axes.flatten()
+            # Multi-camera grid view
+            n_cams = len(images_list)
+            cols = min(3, n_cams)
+            rows = math.ceil(n_cams / cols)
+            fig, axes = plt.subplots(rows, cols, figsize=(4.5 * cols, 3.5 * rows), dpi=90)
+            axes = np.atleast_1d(axes).flatten()
 
             for i, cam_item in enumerate(images_list):
                 try:
@@ -282,20 +290,23 @@ def _(
                 full_img = Image.open(io.BytesIO(cam_item.image)).convert("RGB")
                 orig_w, orig_h = full_img.size
                 max_grid = 480
-                scale = max_grid / max(orig_w, orig_h)
-                grid_img = full_img.resize((int(orig_w * scale), int(orig_h * scale)), Image.Resampling.BILINEAR)
+                scale = min(1.0, max_grid / max(orig_w, orig_h))
+                grid_img = full_img.resize(
+                    (max(1, int(orig_w * scale)), max(1, int(orig_h * scale))),
+                    Image.Resampling.BILINEAR,
+                )
                 axes[i].imshow(np.array(grid_img))
                 axes[i].set_title(cname, fontsize=10)
                 axes[i].axis("off")
 
-            # Turn off unused 6th subplot
-            axes[5].axis("off")
-            plt.suptitle(f"All {len(images_list)} Camera Images Grid", fontsize=13)
+            for unused_ax in axes[n_cams:]:
+                unused_ax.axis("off")
+            plt.suptitle(f"All {n_cams} Camera Images Grid", fontsize=13)
             plt.tight_layout()
 
             camera_output = mo.vstack(
                 [
-                    mo.md("## 📷 Multi-Camera Array (5 Views)"),
+                    mo.md(f"## 📷 Multi-Camera Array ({n_cams} Views)"),
                     fig,
                 ]
             )
@@ -319,22 +330,26 @@ def _(Polygon, frame, mo, np, plt, torch):
             points_all = torch.zeros((0, 3), dtype=torch.float32)
 
         raw_labels = getattr(frame, "laser_labels", []) or []
-        boxes_3d = torch.tensor(
-            [
+        if raw_labels:
+            boxes_3d = torch.tensor(
                 [
-                    lbl.box.center_x,
-                    lbl.box.center_y,
-                    lbl.box.center_z,
-                    lbl.box.length,
-                    lbl.box.width,
-                    lbl.box.height,
-                    lbl.box.heading,
-                ]
-                for lbl in raw_labels
-            ],
-            dtype=torch.float32,
-        )
-        box_types = torch.tensor([int(lbl.type) for lbl in raw_labels], dtype=torch.int64)
+                    [
+                        lbl.box.center_x,
+                        lbl.box.center_y,
+                        lbl.box.center_z,
+                        lbl.box.length,
+                        lbl.box.width,
+                        lbl.box.height,
+                        lbl.box.heading,
+                    ]
+                    for lbl in raw_labels
+                ],
+                dtype=torch.float32,
+            )
+            box_types = torch.tensor([int(lbl.type) for lbl in raw_labels], dtype=torch.int64)
+        else:
+            boxes_3d = torch.zeros((0, 7), dtype=torch.float32)
+            box_types = torch.zeros((0,), dtype=torch.int64)
 
         # BEV Visualization
         if len(points_all) > 0:
@@ -352,7 +367,7 @@ def _(Polygon, frame, mo, np, plt, torch):
             plt.colorbar(sc, ax=ax_bev, label="Height Z (meters)")
 
             # Draw oriented 3D boxes in BEV
-            type_colors = {1: "cyan", 2: "red", 3: "yellow", 4: "orange"}
+            type_colors = {1: "deeppink", 2: "red", 3: "gold", 4: "orange"}
             for b, t in zip(boxes_3d.numpy(), box_types.numpy(), strict=False):
                 _cx, _cy, _, length, width, _, heading = b
                 c, s = np.cos(heading), np.sin(heading)
@@ -366,14 +381,14 @@ def _(Polygon, frame, mo, np, plt, torch):
                     ]
                 )
                 world_corners = local_corners @ rot.T + np.array([_cx, _cy])
-                color = type_colors.get(int(t), "magenta")
+                color = type_colors.get(int(t), "black")
 
                 polygon = Polygon(
                     world_corners,
                     closed=True,
                     fill=False,
                     edgecolor=color,
-                    linewidth=1.5,
+                    linewidth=1.8,
                 )
                 ax_bev.add_patch(polygon)
 
@@ -463,7 +478,7 @@ def _(Image, dataset, io, mo, np, plt, torch):
     else:
         segmentation_example = None
         for _frame_index in range(min(len(dataset), 50)):
-            for _candidate in dataset[_frame_index].images:
+            for _candidate in getattr(dataset[_frame_index], "images", None) or []:
                 _panoptic = getattr(_candidate.camera_segmentation_label, "panoptic_label", None)
                 if _panoptic is not None and len(_panoptic) > 0:
                     segmentation_example = (_frame_index, _candidate, _panoptic)
@@ -516,7 +531,7 @@ def _(
     split_select,
     torch,
 ):
-    if dataset is None:
+    if dataset is None or len(dataset) == 0:
         loader_output = mo.md("")
     else:
 
@@ -537,23 +552,27 @@ def _(
                 out["points"] = torch.cat(pts, dim=0) if pts else torch.zeros((0, 3), dtype=torch.float32)
 
             # 3D Bounding boxes (M, 7) and class targets (M,)
-            if hasattr(item, "laser_labels") and item.laser_labels:
-                out["boxes_3d"] = torch.tensor(
-                    [
+            if hasattr(item, "laser_labels"):
+                if item.laser_labels:
+                    out["boxes_3d"] = torch.tensor(
                         [
-                            lbl.box.center_x,
-                            lbl.box.center_y,
-                            lbl.box.center_z,
-                            lbl.box.length,
-                            lbl.box.width,
-                            lbl.box.height,
-                            lbl.box.heading,
-                        ]
-                        for lbl in item.laser_labels
-                    ],
-                    dtype=torch.float32,
-                )
-                out["labels_3d"] = torch.tensor([int(lbl.type) for lbl in item.laser_labels], dtype=torch.int64)
+                            [
+                                lbl.box.center_x,
+                                lbl.box.center_y,
+                                lbl.box.center_z,
+                                lbl.box.length,
+                                lbl.box.width,
+                                lbl.box.height,
+                                lbl.box.heading,
+                            ]
+                            for lbl in item.laser_labels
+                        ],
+                        dtype=torch.float32,
+                    )
+                    out["labels_3d"] = torch.tensor([int(lbl.type) for lbl in item.laser_labels], dtype=torch.int64)
+                else:
+                    out["boxes_3d"] = torch.zeros((0, 7), dtype=torch.float32)
+                    out["labels_3d"] = torch.zeros((0,), dtype=torch.int64)
 
             return out
 

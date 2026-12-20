@@ -36,6 +36,12 @@ class Keypoint3d:
     visibility: KeypointVisibility
     location_m: Vec3d | None = None
 
+    def __setstate__(self, state: dict) -> None:
+        if "location_m" not in state and "location_px" in state:
+            state = dict(state)
+            state["location_m"] = state.pop("location_px")
+        self.__dict__.update(state)
+
     @property
     def location_px(self) -> Vec3d | None:
         """Deprecated alias retained for objects written by torch_waymo 0.1."""
@@ -69,8 +75,8 @@ class KeypointType(ReversibleIntEnum):
 @dataclass
 class CameraKeypoint:
     type: KeypointType
-    keypoint_2d: Keypoint2d = None
-    keypoint_3d: Keypoint3d = None
+    keypoint_2d: Keypoint2d | None = None
+    keypoint_3d: Keypoint3d | None = None
 
 
 @dataclass

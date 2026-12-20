@@ -1,29 +1,38 @@
 import argparse
+import os
 import pathlib
 
 
-def detect_format(root_path: pathlib.Path, split: str) -> str:
-    if (root_path / split / "vehicle_pose").is_dir():
+def detect_format(root_path: str | os.PathLike[str], split: str) -> str:
+    split_path = pathlib.Path(root_path).expanduser() / split
+    if not split_path.is_dir():
+        raise FileNotFoundError(f"Split directory does not exist: {split_path}")
+    if (split_path / "vehicle_pose").is_dir():
         return "parquet"
-    return "tfrecord"
+    if any(path.is_file() for path in split_path.glob("*.tfrecord")):
+        return "tfrecord"
+    raise FileNotFoundError(
+        f"Could not detect Waymo v2 ('vehicle_pose/' directory) or v1 ('*.tfrecord' files) in {split_path}"
+    )
 
 
 def generate_cache(
-    root_path: pathlib.Path,
+    root_path: str | os.PathLike[str],
     split: str,
     simplified: bool = False,
     source_format: str = "auto",
 ) -> None:
     """Convert a Waymo v1 TFRecord or v2 Parquet split into frame pickles."""
-    selected_format = detect_format(root_path, split) if source_format == "auto" else source_format
+    root = pathlib.Path(root_path).expanduser()
+    selected_format = detect_format(root, split) if source_format == "auto" else source_format
     if selected_format == "parquet":
         from torch_waymo.converters.parquet import generate_parquet_cache
 
-        generate_parquet_cache(root_path, split, simplified)
+        generate_parquet_cache(root, split, simplified)
     elif selected_format == "tfrecord":
         from torch_waymo.converters.tfrecord import generate_tfrecord_cache
 
-        generate_tfrecord_cache(root_path, split, simplified)
+        generate_tfrecord_cache(root, split, simplified)
     else:
         raise ValueError(f"Unknown source format: {selected_format}")
 

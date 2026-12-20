@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools>=77"]
-build-backend = "setuptools.build_meta"
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
 
 [project]
 name = "torch_waymo"
-version = "0.2.0"
+dynamic = ["version"]
 authors = [
     { name = "William Guimont-Martin", email = "william.guimont-martin@norlab.ulaval.ca" },
 ]
@@ -13,7 +13,6 @@ readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
 dependencies = [
-    "ipykernel>=7.2.0",
     "numpy>=1.23.5; python_version < '3.12'",
     "numpy>=1.26; python_version >= '3.12'",
     "torch>=2",
@@ -62,6 +61,9 @@ dev = [
 
 [project.scripts]
 torch-waymo-convert = "torch_waymo.convert_waymo:main"
+
+[tool.hatch.version]
+path = "src/torch_waymo/__init__.py"
 
 [tool.black]
 line-length = 120

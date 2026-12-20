@@ -15,7 +15,6 @@ If this package is useful in your work, please cite it:
     author = {Guimont-Martin, William},
     month = {1},
     title = {{A PyTorch dataloader for Waymo Open Dataset}},
-    version = {0.1.1},
     year = {2023}
 }
 ```
